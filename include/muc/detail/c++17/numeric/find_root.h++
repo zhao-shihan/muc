@@ -23,9 +23,6 @@
 #pragma once
 
 #include "muc/detail/c++17/math/constexpr_cmath.h++"
-#include "muc/detail/c++17/math/llround.h++"
-#include "muc/detail/c++17/math/pow.h++"
-#include "muc/detail/c++17/numeric/midpoint.h++"
 #include "muc/detail/c++17/numeric/tolerance.h++"
 
 #include <algorithm>
@@ -121,19 +118,26 @@ constexpr auto secant(F&& f, T x0, std::optional<T> x1O = {},
 }
 
 /// @brief Brent's method for finding roots of a function.
-/// This function implements Brent-Dekker method for finding roots of a
+/// This function implements the Brent-Dekker method for finding roots of a
 /// function. It iteratively narrows down the root using a combination of
-/// bisection, secant, and inverse quadratic interpolation.
+/// bisection, secant, and inverse quadratic interpolation. The interval
+/// [x1, x2] must bracket a zero: f(x1) and f(x2) must have opposite signs, or
+/// one of them must be zero.
 /// @tparam T The type of the input value.
 /// @tparam F The type of the function to evaluate.
-/// @param f The function to evaluate.
-/// @param x1 The first initial guess for the root.
-/// @param x2 The second initial guess for the root.
+/// @param f The function to evaluate. If f returns NaN, the search fails;
+/// infinite values are not rejected.
+/// @param x1 One endpoint of the bracket.
+/// @param x2 The other endpoint of the bracket.
 /// @param max_iter The maximum number of iterations allowed (default is 300).
 /// @param tol The tolerance configuration for convergence (default is
-/// `tolerance<T>{}`).
-/// @return A pair containing the root value and a boolean indicating if
-/// convergence was achieved.
+/// `tolerance<T>{}`). The convergence tolerance is bounded below by
+/// `2 * std::numeric_limits<T>::epsilon() * |b|`.
+/// @return A pair containing the estimated root and a boolean indicating if
+/// convergence was achieved. On failure, the first element is the evaluated
+/// point with the smallest |f|; NaN values are ignored, while infinite values
+/// are compared normally. If both initial endpoint values are NaN, x2 is
+/// returned.
 template<typename T, typename F,
          std::enable_if_t<std::is_floating_point_v<T> and
                               std::is_invocable_r_v<T, F, T>,
@@ -145,15 +149,41 @@ constexpr auto brent(F&& f, T x1, T x2, int max_iter = 300,
     auto c{x2};
     auto d{x2 - x1};
     auto e{x2 - x1};
-    auto fa{f(a)};
-    auto fb{f(b)};
-    auto fc{fb};
-    // Check if there is a single zero in range
-    if (fa * fb > 0) {
-        return {b, false};
+    T fa{f(a)};
+    T fb{f(b)};
+    T fc{fb};
+    // Reject NaN endpoints
+    if (muc::isnan(fa) or muc::isnan(fb)) {
+        return {muc::isnan(fa) ? b : a, false};
     }
+    // Reject an interval without a sign change
+    if ((fa > 0 and fb > 0) or (fa < 0 and fb < 0)) {
+        return {muc::abs(fa) <= muc::abs(fb) ? a : b, false};
+    }
+    // Select the candidate with the smallest |f| while ignoring NaN values.
+    // Return fallback if all candidate values are NaN.
+    const auto select_best{
+        [](T x1, T f1, T x2, T f2, T x3, T f3, T fallback) -> T {
+            auto best_x{fallback};
+            auto best_f{std::numeric_limits<T>::quiet_NaN()};
+            if (not muc::isnan(f1)) {
+                best_x = x1;
+                best_f = f1;
+            }
+            if (not muc::isnan(f2) and
+                (muc::isnan(best_f) or muc::abs(f2) < muc::abs(best_f))) {
+                best_x = x2;
+                best_f = f2;
+            }
+            if (not muc::isnan(f3) and
+                (muc::isnan(best_f) or muc::abs(f3) < muc::abs(best_f))) {
+                best_x = x3;
+                best_f = f3;
+            }
+            return best_x;
+        }};
     // Start search
-    for (auto iter{0ll}; iter < max_iter; ++iter) {
+    for (int iter{}; iter < max_iter; ++iter) {
         if ((fb > 0 and fc > 0) or (fb < 0 and fc < 0)) {
             c = a;
             fc = fa;
@@ -168,10 +198,9 @@ constexpr auto brent(F&& f, T x1, T x2, int max_iter = 300,
             fb = fc;
             fc = fa;
         }
-        if (muc::isnan(fb)) {
-            break;
-        }
-        const auto tolr{tol.at(b, c) / 2};
+        const auto tolr{
+            std::max(tol.at(b, c) / 2,
+                     2 * std::numeric_limits<T>::epsilon() * muc::abs(b))};
         const auto xm{(c - b) / 2};
         if (muc::abs(xm) <= tolr or fb == 0) {
             return {b, true};
@@ -179,7 +208,7 @@ constexpr auto brent(F&& f, T x1, T x2, int max_iter = 300,
         if (muc::abs(e) >= tolr and muc::abs(fa) > muc::abs(fb)) {
             T p{};
             T q{};
-            const auto s{fb / fa};
+            const T s{fb / fa};
             if (a == c) {
                 p = 2 * xm * s;
                 q = 1 - s;
@@ -210,12 +239,15 @@ constexpr auto brent(F&& f, T x1, T x2, int max_iter = 300,
         if (muc::abs(d) > tolr) {
             b += d;
         } else {
-            b += (xm > 1) ? tolr : -tolr;
+            b += (xm > 0) ? tolr : -tolr;
         }
         fb = f(b);
+        if (muc::isnan(fb)) {
+            return {select_best(a, fa, b, fb, c, fc, b), false};
+        }
     }
-    // nan or max_iter reached
-    return {b, false};
+    // max_iter reached without convergence
+    return {select_best(a, fa, b, fb, c, fc, b), false};
 }
 
 } // namespace muc::find_root
